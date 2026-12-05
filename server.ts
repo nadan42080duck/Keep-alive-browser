@@ -207,6 +207,26 @@ async function main(): Promise<void> {
     }
   });
 
+  app.post('/api/sessions/:id/interact', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const session = await manager.interact(String(req.params.id), req.body);
+      res.json({ session });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Interaction failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/sessions/:id/reset-profile', requireAuth, async (req: Request, res: Response) => {
+    try {
+      const session = await manager.clearProfileData(String(req.params.id));
+      res.json({ session });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reset profile.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
   app.get('/api/sessions/:id/screenshot', requireAuth, async (req: Request, res: Response) => {
     try {
       const jpeg = await manager.captureScreenshot(String(req.params.id));

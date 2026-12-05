@@ -146,33 +146,19 @@ export function NewSessionModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-800 mb-1.5">
+              <label htmlFor="session-mode" className="block text-sm font-medium text-slate-800 mb-1.5">
                 Keep-Alive Behavior
               </label>
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
-                <button
-                  type="button"
-                  onClick={() => setMode('full_reload')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    mode === 'full_reload'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Full Reload
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode('soft_keepalive')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    mode === 'soft_keepalive'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Active + Reload
-                </button>
-              </div>
+              <select
+                id="session-mode"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as SessionMode)}
+                className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              >
+                <option value="full_reload">Full Reload Loop</option>
+                <option value="soft_keepalive">Active Presence + Reload</option>
+                <option value="keepalive_only">Always-On (No Auto-Reload)</option>
+              </select>
             </div>
 
             <div>
@@ -205,6 +191,10 @@ export function NewSessionModal({
               </div>
             </div>
           </div>
+
+          <p className="text-xs text-slate-500">
+            Cookies and logins stay saved on disk in a persistent browser profile for this session.
+          </p>
 
           {error && (
             <div className="px-3.5 py-2.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg">

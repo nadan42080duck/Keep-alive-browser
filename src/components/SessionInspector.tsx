@@ -1,6 +1,29 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Camera, ExternalLink, Pause, Play, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  CornerDownLeft,
+  Eraser,
+  ExternalLink,
+  MousePointerClick,
+  Pause,
+  Play,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import type { SessionMode, SessionRecord } from '../types';
+
+export type InteractionRequest =
+  | { type: 'click'; xRatio: number; yRatio: number }
+  | { type: 'type'; text: string }
+  | { type: 'key'; key: string }
+  | { type: 'scroll'; deltaY: number }
+  | { type: 'navigate'; url: string }
+  | { type: 'back' }
+  | { type: 'forward' };
 
 interface SessionInspectorProps {
   session: SessionRecord | null;
@@ -10,10 +33,13 @@ interface SessionInspectorProps {
   onResume: (id: string) => Promise<void>;
   onReloadNow: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onResetProfile: (id: string) => Promise<void>;
+  onInteract: (id: string, action: InteractionRequest) => Promise<void>;
   onUpdateConfig: (id: string, patch: { reloadIntervalSec: number; mode: SessionMode }) => Promise<void>;
 }
 
-function formatCountdown(nextReloadAt: string | null, nowMs: number): string {
+function formatCountdown(nextReloadAt: string | null, nowMs: number, mode: SessionMode): string {
+  if (mode === 'keepalive_only') return 'No reload (Always-on)';
   if (!nextReloadAt) return '—';
   const diffSec = Math.max(0, Math.ceil((new Date(nextReloadAt).getTime() - nowMs) / 1000));
   if (diffSec < 60) return `${diffSec}s`;
@@ -30,23 +56,37 @@ export function SessionInspector({
   onResume,
   onReloadNow,
   onDelete,
+  onResetProfile,
+  onInteract,
   onUpdateConfig,
 }: SessionInspectorProps) {
   const [snapshotUrl, setSnapshotUrl] = useState<string | null>(null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(true);
+  const [remoteControl, setRemoteControl] = useState(true);
+
+  const [addressDraft, setAddressDraft] = useState('');
+  const [typeDraft, setTypeDraft] = useState('');
+  const [clickMarker, setClickMarker] = useState<{ xPct: number; yPct: number } | null>(null);
+  const [interactBusy, setInteractBusy] = useState(false);
+  const [interactError, setInteractError] = useState<string | null>(null);
+
   const [intervalDraft, setIntervalDraft] = useState(60);
   const [modeDraft, setModeDraft] = useState<SessionMode>('full_reload');
   const [saving, setSaving] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
 
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
   useEffect(() => {
     if (session) {
       setIntervalDraft(session.reloadIntervalSec);
       setModeDraft(session.mode);
+      setAddressDraft(session.currentUrl || session.url);
+      setInteractError(null);
     }
-  }, [session?.id, session?.reloadIntervalSec, session?.mode]);
+  }, [session?.id, session?.reloadIntervalSec, session?.mode, session?.currentUrl, session?.url]);
 
   const fetchSnapshot = useCallback(async () => {
     if (!session || session.status !== 'running') {
@@ -87,11 +127,12 @@ export function SessionInspector({
     if (!autoPreview || !session || session.status !== 'running') {
       return;
     }
+    const intervalMs = remoteControl ? 2000 : 6000;
     const timer = setInterval(() => {
       void fetchSnapshot();
-    }, 6000);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [fetchSnapshot, autoPreview, session?.id, session?.status]);
+  }, [fetchSnapshot, autoPreview, remoteControl, session?.id, session?.status]);
 
   useEffect(() => {
     return () => {
@@ -104,13 +145,13 @@ export function SessionInspector({
       <div className="bg-white border border-slate-200 rounded-xl p-8 flex flex-col items-center justify-center text-center min-h-[420px]">
         <p className="text-sm font-medium text-slate-900">No session selected</p>
         <p className="mt-1 text-xs text-slate-500 max-w-xs">
-          Select an active browser session from the list to inspect its live server-side viewport and adjust its auto-reload timer.
+          Select an active browser session from the list to control it remotely, log into accounts, or adjust its reload timer.
         </p>
       </div>
     );
   }
 
-  const handleAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: () => Promise<void>) => {
     setActionBusy(true);
     try {
       await fn();
@@ -118,6 +159,76 @@ export function SessionInspector({
     } finally {
       setActionBusy(false);
     }
+  };
+
+  const sendInteraction = async (action: InteractionRequest) => {
+    if (session.status !== 'running') return;
+    setInteractBusy(true);
+    setInteractError(null);
+    try {
+      await onInteract(session.id, action);
+      await fetchSnapshot();
+    } catch (err) {
+      setInteractError(err instanceof Error ? err.message : 'Remote interaction failed.');
+    } finally {
+      setInteractBusy(false);
+    }
+  };
+
+  const handleImageClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!remoteControl || session.status !== 'running' || !imgRef.current) return;
+    const rect = imgRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const xRatio = (e.clientX - rect.left) / rect.width;
+    const yRatio = (e.clientY - rect.top) / rect.height;
+
+    setClickMarker({ xPct: xRatio * 100, yPct: yRatio * 100 });
+    setTimeout(() => setClickMarker(null), 500);
+
+    void sendInteraction({ type: 'click', xRatio, yRatio });
+  };
+
+  const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!remoteControl || session.status !== 'running') return;
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    const mappedKeys = new Set([
+      'Enter',
+      'Backspace',
+      'Tab',
+      'Escape',
+      'Delete',
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+    ]);
+
+    if (mappedKeys.has(e.key)) {
+      e.preventDefault();
+      void sendInteraction({ type: 'key', key: e.key });
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      void sendInteraction({ type: 'type', text: e.key });
+    }
+  };
+
+  const handleNavigateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = addressDraft.trim();
+    if (!trimmed) return;
+    const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    void sendInteraction({ type: 'navigate', url: withScheme });
+  };
+
+  const handleSendText = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!typeDraft) return;
+    const text = typeDraft;
+    setTypeDraft('');
+    void sendInteraction({ type: 'type', text });
   };
 
   const handleSaveTimer = async (e: React.FormEvent) => {
@@ -138,7 +249,7 @@ export function SessionInspector({
       {/* Header */}
       <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span
               className={
                 session.status === 'running'
@@ -155,18 +266,18 @@ export function SessionInspector({
               {session.viewport === 'mobile' ? '390×844' : '1280×720'}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">
-              Reloads: {session.reloadCount}
-            </span>
+            <span>Persistent Profile</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">Reloads: {session.reloadCount}</span>
           </div>
           <h3 className="mt-1 text-base font-semibold text-slate-900 truncate">{session.label}</h3>
           <a
-            href={session.url}
+            href={session.currentUrl || session.url}
             target="_blank"
             rel="noopener noreferrer"
             className="mt-0.5 inline-flex items-center gap-1 text-xs font-mono text-slate-500 hover:text-blue-600 truncate max-w-full"
           >
-            <span className="truncate">{session.url}</span>
+            <span className="truncate">{session.currentUrl || session.url}</span>
             <ExternalLink className="w-3 h-3 shrink-0" />
           </a>
         </div>
@@ -176,7 +287,7 @@ export function SessionInspector({
             <button
               type="button"
               disabled={actionBusy}
-              onClick={() => void handleAction(() => onPause(session.id))}
+              onClick={() => void runAction(() => onPause(session.id))}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <Pause className="w-3.5 h-3.5" />
@@ -186,7 +297,7 @@ export function SessionInspector({
             <button
               type="button"
               disabled={actionBusy}
-              onClick={() => void handleAction(() => onResume(session.id))}
+              onClick={() => void runAction(() => onResume(session.id))}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
@@ -196,11 +307,12 @@ export function SessionInspector({
           <button
             type="button"
             disabled={actionBusy}
-            onClick={() => void handleAction(() => onReloadNow(session.id))}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            onClick={() => void runAction(() => onResetProfile(session.id))}
+            title="Clear saved cookies and log out"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
-            Reload Now
+            <Eraser className="w-3.5 h-3.5" />
+            Clear Cookies
           </button>
           <button
             type="button"
@@ -214,17 +326,75 @@ export function SessionInspector({
         </div>
       </div>
 
-      {/* Live Viewport Screenshot */}
-      <div className="p-5 border-b border-slate-200 bg-slate-50/70">
-        <div className="flex items-center justify-between mb-3">
+      {/* Interactive Browser Bar & Viewport */}
+      <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-50/70 space-y-3">
+        {/* Browser Navigation Bar */}
+        <form onSubmit={handleNavigateSubmit} className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={interactBusy || session.status !== 'running'}
+            onClick={() => void sendInteraction({ type: 'back' })}
+            aria-label="Back"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={interactBusy || session.status !== 'running'}
+            onClick={() => void sendInteraction({ type: 'forward' })}
+            aria-label="Forward"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={actionBusy}
+            onClick={() => void runAction(() => onReloadNow(session.id))}
+            aria-label="Reload page"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
+          </button>
+          <input
+            type="text"
+            value={addressDraft}
+            onChange={(e) => setAddressDraft(e.target.value)}
+            placeholder="https://accounts.google.com"
+            disabled={session.status !== 'running'}
+            className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-100"
+          />
+          <button
+            type="submit"
+            disabled={interactBusy || session.status !== 'running'}
+            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
+          >
+            Go
+          </button>
+        </form>
+
+        {/* Control Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs text-slate-600">
-            <span className="font-medium text-slate-800">Server Browser Viewport</span>
-            <span className="mx-1.5 text-slate-400">·</span>
             <span className="font-mono tabular-nums">
-              Next reload: {session.status === 'running' ? formatCountdown(session.nextReloadAt, nowMs) : 'Paused'}
+              Next reload: {session.status === 'running' ? formatCountdown(session.nextReloadAt, nowMs, session.mode) : 'Paused'}
             </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setRemoteControl((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                remoteControl
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <MousePointerClick className="w-3.5 h-3.5" />
+              {remoteControl ? 'Remote Control: On' : 'Remote Control: Off'}
+            </button>
+
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -232,8 +402,9 @@ export function SessionInspector({
                 onChange={(e) => setAutoPreview(e.target.checked)}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-600"
               />
-              Auto-refresh view
+              Live feed
             </label>
+
             <button
               type="button"
               onClick={() => void fetchSnapshot()}
@@ -241,27 +412,49 @@ export function SessionInspector({
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:opacity-40 whitespace-nowrap"
             >
               <Camera className="w-3.5 h-3.5" />
-              {snapshotLoading ? 'Capturing...' : 'Capture'}
+              {snapshotLoading ? 'Syncing...' : 'Refresh'}
             </button>
           </div>
         </div>
 
-        <div className="aspect-video w-full bg-slate-900 rounded-lg overflow-hidden border border-slate-200 flex items-center justify-center">
+        {/* Clickable & Focusable Browser Viewport */}
+        <div
+          tabIndex={0}
+          onKeyDown={handleViewportKeyDown}
+          className={`relative aspect-video w-full bg-slate-900 rounded-lg overflow-hidden border flex items-center justify-center focus:outline-none ${
+            remoteControl && session.status === 'running'
+              ? 'border-blue-500 ring-2 ring-blue-500/15'
+              : 'border-slate-200'
+          }`}
+        >
           {session.status !== 'running' ? (
             <div className="text-center px-6">
               <p className="text-sm font-medium text-slate-200">
                 {session.status === 'paused' ? 'Session is paused' : 'Session encountered an error'}
               </p>
               <p className="mt-1 text-xs text-slate-400 max-w-sm">
-                {session.lastError || 'Resume this session to reopen the server-side Chromium tab.'}
+                {session.lastError || 'Resume this session to reopen your persistent Chromium profile.'}
               </p>
             </div>
           ) : snapshotUrl ? (
-            <img
-              src={snapshotUrl}
-              alt={`Live server browser view for ${session.label}`}
-              className="w-full h-full object-contain bg-white"
-            />
+            <div className="relative w-full h-full flex items-center justify-center">
+              <img
+                ref={imgRef}
+                src={snapshotUrl}
+                onClick={handleImageClick}
+                alt={`Interactive server browser view for ${session.label}`}
+                className={`max-w-full max-h-full object-contain bg-white select-none ${
+                  remoteControl ? 'cursor-crosshair' : ''
+                }`}
+                draggable={false}
+              />
+              {clickMarker && (
+                <span
+                  style={{ left: `${clickMarker.xPct}%`, top: `${clickMarker.yPct}%` }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-5 h-5 rounded-full border-2 border-blue-600 bg-blue-500/20"
+                />
+              )}
+            </div>
           ) : (
             <div className="text-center px-6">
               <p className="text-xs text-slate-300">
@@ -271,9 +464,85 @@ export function SessionInspector({
           )}
         </div>
 
-        {session.lastError && session.status === 'running' && (
-          <p className="mt-2 text-xs text-amber-700 font-medium">
-            Last warning: {session.lastError}
+        {/* Remote Keyboard & Scroll Controls */}
+        {remoteControl && session.status === 'running' && (
+          <div className="space-y-2">
+            <form onSubmit={handleSendText} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={typeDraft}
+                onChange={(e) => setTypeDraft(e.target.value)}
+                placeholder="Click a field above, then type text here (email, password, search)..."
+                className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={interactBusy || !typeDraft}
+                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+              >
+                Send Text
+              </button>
+            </form>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'key', key: 'Enter' })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                <CornerDownLeft className="w-3 h-3" />
+                Enter
+              </button>
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'key', key: 'Backspace' })}
+                className="px-2.5 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                Backspace
+              </button>
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'key', key: 'Tab' })}
+                className="px-2.5 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                Tab
+              </button>
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'key', key: 'Escape' })}
+                className="px-2.5 py-1 text-xs font-mono text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                Esc
+              </button>
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'scroll', deltaY: -450 })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                <ChevronUp className="w-3 h-3" />
+                Scroll Up
+              </button>
+              <button
+                type="button"
+                disabled={interactBusy}
+                onClick={() => void sendInteraction({ type: 'scroll', deltaY: 450 })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100"
+              >
+                <ChevronDown className="w-3 h-3" />
+                Scroll Down
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(interactError || (session.lastError && session.status === 'running')) && (
+          <p className="text-xs text-amber-700 font-medium">
+            {interactError || `Last warning: ${session.lastError}`}
           </p>
         )}
       </div>
@@ -290,9 +559,10 @@ export function SessionInspector({
               type="number"
               min={5}
               max={86400}
+              disabled={modeDraft === 'keepalive_only'}
               value={intervalDraft}
               onChange={(e) => setIntervalDraft(Number(e.target.value))}
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+              className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-100"
             />
           </div>
 
@@ -308,6 +578,7 @@ export function SessionInspector({
             >
               <option value="full_reload">Full Page Reload</option>
               <option value="soft_keepalive">Active Presence + Reload</option>
+              <option value="keepalive_only">Always-On (No Auto-Reload)</option>
             </select>
           </div>
 
@@ -340,9 +611,9 @@ export function SessionInspector({
             </span>
           </div>
           <div>
-            <span className="text-slate-500 block">Created</span>
-            <span className="mt-0.5 font-mono tabular-nums font-medium text-slate-900 block">
-              {new Date(session.createdAt).toLocaleDateString()}
+            <span className="text-slate-500 block">Profile Storage</span>
+            <span className="mt-0.5 font-medium text-emerald-700 block">
+              Saved on disk
             </span>
           </div>
         </div>

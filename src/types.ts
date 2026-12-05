@@ -1,4 +1,4 @@
-export type SessionMode = 'full_reload' | 'soft_keepalive';
+export type SessionMode = 'full_reload' | 'soft_keepalive' | 'keepalive_only';
 export type ViewportPreset = 'desktop' | 'mobile';
 export type SessionStatus = 'running' | 'paused' | 'error';
 
@@ -6,6 +6,7 @@ export interface SessionRecord {
   id: string;
   label: string;
   url: string;
+  currentUrl: string;
   reloadIntervalSec: number;
   mode: SessionMode;
   viewport: ViewportPreset;
@@ -15,6 +16,7 @@ export interface SessionRecord {
   lastHttpStatus: number | null;
   lastError: string | null;
   reloadCount: number;
+  profilePersistent: boolean;
   createdAt: string;
   lastReloadAt: string | null;
   nextReloadAt: string | null;

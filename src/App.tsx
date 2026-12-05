@@ -10,6 +10,7 @@ import {
 import { NewSessionModal } from './components/NewSessionModal';
 import { RailwayDeployView } from './components/RailwayDeployView';
 import { SessionInspector } from './components/SessionInspector';
+import type { InteractionRequest } from './components/SessionInspector';
 import type {
   SessionLogEntry,
   SessionMode,
@@ -321,6 +322,27 @@ export default function App() {
       method: 'PATCH',
       body: JSON.stringify(patch),
     });
+    if (res.ok) {
+      const { session } = (await res.json()) as { session: SessionRecord };
+      setSessions((prev) => prev.map((s) => (s.id === id ? session : s)));
+    }
+  };
+
+  const handleInteract = async (id: string, action: InteractionRequest) => {
+    const res = await apiFetch(`/api/sessions/${id}/interact`, {
+      method: 'POST',
+      body: JSON.stringify(action),
+    });
+    const data = (await res.json()) as { session?: SessionRecord; error?: string };
+    if (!res.ok || !data.session) {
+      throw new Error(data.error || 'Interaction failed.');
+    }
+    const updated = data.session;
+    setSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
+  };
+
+  const handleResetProfile = async (id: string) => {
+    const res = await apiFetch(`/api/sessions/${id}/reset-profile`, { method: 'POST' });
     if (res.ok) {
       const { session } = (await res.json()) as { session: SessionRecord };
       setSessions((prev) => prev.map((s) => (s.id === id ? session : s)));
@@ -694,6 +716,8 @@ export default function App() {
                       onResume={handleResume}
                       onReloadNow={handleReloadNow}
                       onDelete={handleDelete}
+                      onResetProfile={handleResetProfile}
+                      onInteract={handleInteract}
                       onUpdateConfig={handleUpdateConfig}
                     />
                   </div>
