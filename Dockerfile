@@ -4,7 +4,7 @@ WORKDIR /app
 
 # Install dependencies first for Docker layer caching
 COPY package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
 
 # Install Playwright Chromium and required OS libraries
 RUN npx playwright install --with-deps chromium

@@ -6,7 +6,7 @@ const DOCKERFILE_SNIPPET = `FROM node:22-bookworm-slim
 WORKDIR /app
 
 COPY package*.json ./
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
 
 # Install Playwright Chromium and system dependencies
 RUN npx playwright install --with-deps chromium
