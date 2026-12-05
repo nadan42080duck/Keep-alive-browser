@@ -1,0 +1,6 @@
+{
+  "name": "KeepAlive Runner",
+  "description": "24/7 server-side headless browser session runner with configurable auto-reload loops, live viewport snapshots, and Railway deployment files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
