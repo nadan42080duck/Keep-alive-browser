@@ -8,6 +8,7 @@ import {
   CornerDownLeft,
   Eraser,
   ExternalLink,
+  KeyRound,
   MousePointerClick,
   Pause,
   Play,
@@ -34,6 +35,7 @@ interface SessionInspectorProps {
   onReloadNow: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onResetProfile: (id: string) => Promise<void>;
+  onImportCookies: (id: string, cookies: unknown[]) => Promise<number>;
   onInteract: (id: string, action: InteractionRequest) => Promise<void>;
   onUpdateConfig: (id: string, patch: { reloadIntervalSec: number; mode: SessionMode }) => Promise<void>;
 }
@@ -57,6 +59,7 @@ export function SessionInspector({
   onReloadNow,
   onDelete,
   onResetProfile,
+  onImportCookies,
   onInteract,
   onUpdateConfig,
 }: SessionInspectorProps) {
@@ -72,6 +75,13 @@ export function SessionInspector({
   const [interactBusy, setInteractBusy] = useState(false);
   const [interactError, setInteractError] = useState<string | null>(null);
 
+  const [cookiePanelOpen, setCookiePanelOpen] = useState(false);
+  const [cookieJsonDraft, setCookieJsonDraft] = useState('');
+  const [cookieBusy, setCookieBusy] = useState(false);
+  const [cookieFeedback, setCookieFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+
   const [intervalDraft, setIntervalDraft] = useState(60);
   const [modeDraft, setModeDraft] = useState<SessionMode>('full_reload');
   const [saving, setSaving] = useState(false);
@@ -85,6 +95,7 @@ export function SessionInspector({
       setModeDraft(session.mode);
       setAddressDraft(session.currentUrl || session.url);
       setInteractError(null);
+      setCookieFeedback(null);
     }
   }, [session?.id, session?.reloadIntervalSec, session?.mode, session?.currentUrl, session?.url]);
 
@@ -145,7 +156,7 @@ export function SessionInspector({
       <div className="bg-white border border-slate-200 rounded-xl p-8 flex flex-col items-center justify-center text-center min-h-[420px]">
         <p className="text-sm font-medium text-slate-900">No session selected</p>
         <p className="mt-1 text-xs text-slate-500 max-w-xs">
-          Select an active browser session from the list to control it remotely, log into accounts, or adjust its reload timer.
+          Select an active browser session from the list to control it remotely, import cookies, or adjust its reload timer.
         </p>
       </div>
     );
@@ -231,6 +242,38 @@ export function SessionInspector({
     void sendInteraction({ type: 'type', text });
   };
 
+  const handleImportCookiesSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCookieBusy(true);
+    setCookieFeedback(null);
+    try {
+      const parsed = JSON.parse(cookieJsonDraft) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { cookies?: unknown[] }).cookies)
+        ? (parsed as { cookies: unknown[] }).cookies
+        : null;
+
+      if (!list) {
+        throw new Error('Paste a valid JSON array of cookies (e.g. exported from Cookie-Editor).');
+      }
+      const count = await onImportCookies(session.id, list);
+      setCookieFeedback({
+        kind: 'ok',
+        text: `Imported ${count} cookie(s) and reloaded session.`,
+      });
+      setCookieJsonDraft('');
+      await fetchSnapshot();
+    } catch (err) {
+      setCookieFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Invalid JSON cookie format.',
+      });
+    } finally {
+      setCookieBusy(false);
+    }
+  };
+
   const handleSaveTimer = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -247,7 +290,7 @@ export function SessionInspector({
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
       {/* Header */}
-      <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-4">
+      <div className="px-4 sm:px-5 py-4 border-b border-slate-200 flex flex-col gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <span
@@ -282,7 +325,7 @@ export function SessionInspector({
           </a>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           {session.status === 'running' ? (
             <button
               type="button"
@@ -306,6 +349,19 @@ export function SessionInspector({
           )}
           <button
             type="button"
+            disabled={session.status !== 'running'}
+            onClick={() => setCookiePanelOpen((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap disabled:opacity-50 ${
+              cookiePanelOpen
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Import Cookies
+          </button>
+          <button
+            type="button"
             disabled={actionBusy}
             onClick={() => void runAction(() => onResetProfile(session.id))}
             title="Clear saved cookies and log out"
@@ -319,23 +375,75 @@ export function SessionInspector({
             disabled={actionBusy}
             onClick={() => void onDelete(session.id)}
             aria-label="Delete session"
-            className="p-1.5 text-slate-500 hover:text-red-600 bg-white border border-slate-200 rounded-lg hover:border-red-200 transition-colors"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-red-600 bg-white border border-slate-200 rounded-lg hover:border-red-200 transition-colors ml-auto"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
+      {/* Collapsible Import Cookies Drawer */}
+      {cookiePanelOpen && (
+        <form
+          onSubmit={handleImportCookiesSubmit}
+          className="p-4 sm:p-5 border-b border-slate-200 bg-slate-50 space-y-3"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-slate-900">
+                Import Logged-In Browser Cookies (JSON)
+              </p>
+              <p className="mt-0.5 text-xs text-slate-600 leading-relaxed">
+                If Google blocks direct password login on a cloud server IP, sign in on your own browser, export cookies as JSON (for example with the Cookie-Editor extension), and paste them below.
+              </p>
+            </div>
+          </div>
+          <textarea
+            rows={4}
+            required
+            value={cookieJsonDraft}
+            onChange={(e) => setCookieJsonDraft(e.target.value)}
+            placeholder='[{"name":"SID","value":"...","domain":".google.com","path":"/","secure":true,"httpOnly":true}]'
+            className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+          />
+          {cookieFeedback && (
+            <p
+              className={`text-xs font-medium ${
+                cookieFeedback.kind === 'ok' ? 'text-emerald-700' : 'text-red-700'
+              }`}
+            >
+              {cookieFeedback.text}
+            </p>
+          )}
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCookiePanelOpen(false)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100"
+            >
+              Close
+            </button>
+            <button
+              type="submit"
+              disabled={cookieBusy || !cookieJsonDraft.trim()}
+              className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50"
+            >
+              {cookieBusy ? 'Applying...' : 'Apply Cookies & Reload'}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Interactive Browser Bar & Viewport */}
       <div className="p-4 sm:p-5 border-b border-slate-200 bg-slate-50/70 space-y-3">
         {/* Browser Navigation Bar */}
-        <form onSubmit={handleNavigateSubmit} className="flex items-center gap-1.5">
+        <form onSubmit={handleNavigateSubmit} className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
             disabled={interactBusy || session.status !== 'running'}
             onClick={() => void sendInteraction({ type: 'back' })}
             aria-label="Back"
-            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
           </button>
@@ -344,7 +452,7 @@ export function SessionInspector({
             disabled={interactBusy || session.status !== 'running'}
             onClick={() => void sendInteraction({ type: 'forward' })}
             aria-label="Forward"
-            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 shrink-0"
           >
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
@@ -353,7 +461,7 @@ export function SessionInspector({
             disabled={actionBusy}
             onClick={() => void runAction(() => onReloadNow(session.id))}
             aria-label="Reload page"
-            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40"
+            className="p-1.5 text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 shrink-0"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${actionBusy ? 'animate-spin' : ''}`} />
           </button>
@@ -363,12 +471,12 @@ export function SessionInspector({
             onChange={(e) => setAddressDraft(e.target.value)}
             placeholder="https://accounts.google.com"
             disabled={session.status !== 'running'}
-            className="flex-1 min-w-0 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-100"
+            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600 disabled:bg-slate-100"
           />
           <button
             type="submit"
             disabled={interactBusy || session.status !== 'running'}
-            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
+            className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap shrink-0"
           >
             Go
           </button>
@@ -467,18 +575,18 @@ export function SessionInspector({
         {/* Remote Keyboard & Scroll Controls */}
         {remoteControl && session.status === 'running' && (
           <div className="space-y-2">
-            <form onSubmit={handleSendText} className="flex items-center gap-2">
+            <form onSubmit={handleSendText} className="flex items-center gap-2 min-w-0">
               <input
                 type="text"
                 value={typeDraft}
                 onChange={(e) => setTypeDraft(e.target.value)}
-                placeholder="Click a field above, then type text here (email, password, search)..."
+                placeholder="Type text to send..."
                 className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
               <button
                 type="submit"
                 disabled={interactBusy || !typeDraft}
-                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 Send Text
               </button>
@@ -548,7 +656,7 @@ export function SessionInspector({
       </div>
 
       {/* Inline Auto-Reload Config */}
-      <form onSubmit={handleSaveTimer} className="p-5 space-y-4">
+      <form onSubmit={handleSaveTimer} className="p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-end gap-4">
           <div className="flex-1 min-w-[160px]">
             <label htmlFor="edit-interval" className="block text-xs font-medium text-slate-700 mb-1">

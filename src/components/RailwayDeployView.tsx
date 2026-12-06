@@ -8,8 +8,11 @@ WORKDIR /app
 COPY package*.json ./
 RUN if [ -f package-lock.json ]; then npm ci --legacy-peer-deps; else npm install --legacy-peer-deps; fi
 
-# Install Playwright Chromium and system dependencies
-RUN npx playwright install --with-deps chromium
+# Install Playwright Chromium, system libraries, and Xvfb virtual display
+RUN npx playwright install --with-deps chromium \\
+  && apt-get update \\
+  && apt-get install -y --no-install-recommends xvfb \\
+  && rm -rf /var/lib/apt/lists/*
 
 COPY . .
 RUN npm run build
@@ -17,9 +20,10 @@ RUN npm run build
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DATA_DIR=/app/data
+ENV DISPLAY=:99
 
 EXPOSE 3000
-CMD ["npm", "start"]`;
+CMD ["sh", "-c", "rm -f /tmp/.X99-lock && Xvfb :99 -screen 0 1280x720x24 -nolisten tcp >/dev/null 2>&1 & sleep 0.5 && exec npm start"]`;
 
 const RAILWAY_JSON_SNIPPET = `{
   "$schema": "https://railway.com/railway.schema.json",

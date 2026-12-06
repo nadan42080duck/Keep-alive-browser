@@ -349,6 +349,24 @@ export default function App() {
     }
   };
 
+  const handleImportCookies = async (id: string, cookies: unknown[]): Promise<number> => {
+    const res = await apiFetch(`/api/sessions/${id}/cookies`, {
+      method: 'POST',
+      body: JSON.stringify({ cookies }),
+    });
+    const data = (await res.json()) as {
+      session?: SessionRecord;
+      importedCount?: number;
+      error?: string;
+    };
+    if (!res.ok || !data.session) {
+      throw new Error(data.error || 'Failed to import cookies.');
+    }
+    const updated = data.session;
+    setSessions((prev) => prev.map((s) => (s.id === id ? updated : s)));
+    return data.importedCount ?? cookies.length;
+  };
+
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return sessions.filter((s) => {
@@ -717,6 +735,7 @@ export default function App() {
                       onReloadNow={handleReloadNow}
                       onDelete={handleDelete}
                       onResetProfile={handleResetProfile}
+                      onImportCookies={handleImportCookies}
                       onInteract={handleInteract}
                       onUpdateConfig={handleUpdateConfig}
                     />

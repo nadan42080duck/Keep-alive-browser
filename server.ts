@@ -80,7 +80,7 @@ async function main(): Promise<void> {
 
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '512kb' }));
 
   // Public health check for Railway
   app.get('/api/health', (_req: Request, res: Response) => {

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright';
-import type { BrowserContext, Page } from 'playwright';
+import type { BrowserContext, Cookie, Page } from 'playwright';
 import { assertPublicHttpUrl, isUrlAllowedSync } from './urlGuard.ts';
 
 export type SessionMode = 'full_reload' | 'soft_keepalive' | 'keepalive_only';
@@ -18,6 +18,19 @@ export type InteractionPayload =
   | { type: 'navigate'; url: string }
   | { type: 'back' }
   | { type: 'forward' };
+
+export interface RawImportedCookie {
+  name?: unknown;
+  value?: unknown;
+  domain?: unknown;
+  path?: unknown;
+  secure?: unknown;
+  httpOnly?: unknown;
+  sameSite?: unknown;
+  expires?: unknown;
+  expirationDate?: unknown;
+  session?: unknown;
+}
 
 export interface SessionRecord {
   id: string;
@@ -72,11 +85,6 @@ interface ActiveRuntime {
   busy: boolean;
 }
 
-const DEFAULT_DESKTOP_UA =
-  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const DEFAULT_MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-
 const ALLOWED_KEYS = new Set([
   'Enter',
   'Backspace',
@@ -93,6 +101,14 @@ const ALLOWED_KEYS = new Set([
   'PageUp',
   'PageDown',
 ]);
+
+function normalizeSameSite(raw: unknown): 'Strict' | 'Lax' | 'None' {
+  if (typeof raw !== 'string') return 'Lax';
+  const val = raw.trim().toLowerCase();
+  if (val === 'strict') return 'Strict';
+  if (val === 'none' || val === 'no_restriction') return 'None';
+  return 'Lax';
+}
 
 export class BrowserSessionManager extends EventEmitter {
   private readonly dataDir: string;
@@ -217,7 +233,7 @@ export class BrowserSessionManager extends EventEmitter {
       reloadIntervalSec: intervalSec,
       mode,
       viewport,
-      userAgent: customUa || (viewport === 'mobile' ? DEFAULT_MOBILE_UA : DEFAULT_DESKTOP_UA),
+      userAgent: customUa,
       status: 'running',
       pageTitle: 'Connecting...',
       lastHttpStatus: null,
@@ -340,7 +356,9 @@ export class BrowserSessionManager extends EventEmitter {
     }
 
     const page = runtime.page;
-    const viewport = page.viewportSize() ?? (session.viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 720 });
+    const viewport =
+      page.viewportSize() ??
+      (session.viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 720 });
 
     if (action.type === 'click') {
       const rx = Math.max(0, Math.min(1, Number(action.xRatio)));
@@ -379,7 +397,6 @@ export class BrowserSessionManager extends EventEmitter {
     session.currentUrl = page.url() || session.currentUrl;
     session.pageTitle = (await page.title().catch(() => '')) || session.pageTitle;
 
-    // Postpone scheduled auto-reload by at least 60s while user is actively interacting
     if (session.status === 'running' && session.mode !== 'keepalive_only') {
       const minPauseMs = Math.max(session.reloadIntervalSec * 1000, 60000);
       this.scheduleNextReload(id, minPauseMs);
@@ -388,6 +405,88 @@ export class BrowserSessionManager extends EventEmitter {
     this.persist();
     this.emitUpdate('session:updated', session);
     return session;
+  }
+
+  public async importCookies(
+    id: string,
+    rawList: RawImportedCookie[]
+  ): Promise<{ session: SessionRecord; importedCount: number }> {
+    const session = this.sessions.get(id);
+    const runtime = this.runtimes.get(id);
+    if (!session || !runtime || runtime.page.isClosed()) {
+      throw new Error('Start or resume this session before importing cookies.');
+    }
+
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      throw new Error('Provide a non-empty JSON array of cookies.');
+    }
+
+    if (rawList.length > 300) {
+      throw new Error('Too many cookies in one import (max 300).');
+    }
+
+    const sanitized: Cookie[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item.name !== 'string' || typeof item.value !== 'string') {
+        continue;
+      }
+      const name = item.name.trim();
+      const domain = typeof item.domain === 'string' ? item.domain.trim() : '';
+      if (!name || !domain) {
+        continue;
+      }
+      const pathVal = typeof item.path === 'string' && item.path.startsWith('/') ? item.path : '/';
+      const sameSite = normalizeSameSite(item.sameSite);
+      const secure = sameSite === 'None' ? true : Boolean(item.secure);
+      const httpOnly = Boolean(item.httpOnly);
+
+      let expires = -1;
+      if (!item.session) {
+        const rawExp =
+          typeof item.expirationDate === 'number'
+            ? item.expirationDate
+            : typeof item.expires === 'number'
+            ? item.expires
+            : null;
+        if (rawExp !== null && Number.isFinite(rawExp) && rawExp > 0) {
+          expires = Math.round(rawExp);
+        }
+      }
+
+      sanitized.push({
+        name,
+        value: item.value,
+        domain,
+        path: pathVal,
+        expires,
+        httpOnly,
+        secure,
+        sameSite,
+      });
+    }
+
+    if (sanitized.length === 0) {
+      throw new Error('No valid cookies with name, value, and domain were found.');
+    }
+
+    await runtime.context.addCookies(sanitized);
+    await runtime.page
+      .reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
+      .catch(() => {});
+
+    session.currentUrl = runtime.page.url() || session.currentUrl;
+    session.pageTitle = (await runtime.page.title().catch(() => '')) || session.pageTitle;
+    session.lastError = null;
+    this.persist();
+    this.emitUpdate('session:updated', session);
+    this.addLog(
+      session.id,
+      session.label,
+      'info',
+      `Imported ${sanitized.length} cookie(s) into persistent browser profile and reloaded.`
+    );
+
+    return { session, importedCount: sanitized.length };
   }
 
   public async clearProfileData(id: string): Promise<SessionRecord> {
@@ -467,6 +566,47 @@ export class BrowserSessionManager extends EventEmitter {
     return Math.max(5, Math.min(86400, Math.round(seconds)));
   }
 
+  private async launchBrowserContext(
+    profileDir: string,
+    session: SessionRecord
+  ): Promise<BrowserContext> {
+    const viewportSize =
+      session.viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 720 };
+    const hasDisplay = Boolean(process.env.DISPLAY);
+    const launchArgs = [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+      '--window-size=1280,720',
+    ];
+
+    const baseOptions = {
+      viewport: viewportSize,
+      locale: 'en-US',
+      timezoneId: 'UTC',
+      ignoreHTTPSErrors: false,
+      ignoreDefaultArgs: ['--enable-automation'],
+      args: launchArgs,
+      ...(session.userAgent ? { userAgent: session.userAgent } : {}),
+    };
+
+    // 1. Prefer full Chromium binary (headed inside Xvfb on Railway, or --headless=new)
+    try {
+      return await chromium.launchPersistentContext(profileDir, {
+        ...baseOptions,
+        channel: 'chromium',
+        headless: !hasDisplay,
+      });
+    } catch {
+      // 2. Fallback to default Playwright headless binary if full chromium channel isn't installed
+      return await chromium.launchPersistentContext(profileDir, {
+        ...baseOptions,
+        headless: true,
+      });
+    }
+  }
+
   private async startSessionRuntime(id: string): Promise<void> {
     const session = this.sessions.get(id);
     if (!session || this.shuttingDown) return;
@@ -480,42 +620,32 @@ export class BrowserSessionManager extends EventEmitter {
       const profileDir = this.resolveProfileDir(id);
       fs.mkdirSync(profileDir, { recursive: true });
 
-      const viewportSize =
-        session.viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 720 };
-
-      const context = await chromium.launchPersistentContext(profileDir, {
-        headless: true,
-        viewport: viewportSize,
-        userAgent: session.userAgent,
-        ignoreHTTPSErrors: false,
-        args: [
-          '--no-sandbox',
-          '--disable-setuid-sandbox',
-          '--disable-dev-shm-usage',
-          '--disable-gpu',
-          '--disable-blink-features=AutomationControlled',
-        ],
-      });
-
+      const context = await this.launchBrowserContext(profileDir, session);
       this.browserError = null;
 
       await context.addInitScript(() => {
         Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+        if (!(window as unknown as Record<string, unknown>).chrome) {
+          (window as unknown as Record<string, unknown>).chrome = { runtime: {} };
+        }
       });
 
       const existingPages = context.pages();
       const page = existingPages[0] || (await context.newPage());
 
-      // Keep single active tab cleanly tracked if popup links open
       context.on('page', (newPage) => {
         const currentRuntime = this.runtimes.get(id);
         if (currentRuntime) {
           currentRuntime.page = newPage;
-          void newPage.waitForLoadState('domcontentloaded').then(async () => {
-            session.currentUrl = newPage.url() || session.currentUrl;
-            session.pageTitle = (await newPage.title().catch(() => '')) || session.pageTitle;
-            this.emitUpdate('session:updated', session);
-          }).catch(() => {});
+          void newPage
+            .waitForLoadState('domcontentloaded')
+            .then(async () => {
+              session.currentUrl = newPage.url() || session.currentUrl;
+              session.pageTitle = (await newPage.title().catch(() => '')) || session.pageTitle;
+              this.emitUpdate('session:updated', session);
+            })
+            .catch(() => {});
         }
       });
 
